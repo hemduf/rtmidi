@@ -45,7 +45,7 @@ if(WINDOWS)
 endif()
 
 # Build Options
-set(RTMIDI_TARGETNAME_UNINSTALL "rt_uninstall" CACHE STRING "Name of 'uninstall' build target")
+set(RTMIDI_TARGETNAME_UNINSTALL "rt_midi_uninstall" CACHE STRING "Name of 'uninstall' build target")
 option(RTMIDI_BUILD_WEBMIDI_EXAMPLES "Include Web MIDI browser examples in the default build." OFF)
 
 # API Options
