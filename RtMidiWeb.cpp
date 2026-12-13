@@ -7,7 +7,7 @@
 
 #include "RtMidi.h"
 
-#if defined(__WEB_MIDI_API__)
+#if defined(RTMIDI_API_WEBMIDI) || defined(__WEB_MIDI_API__)
 
 #include <emscripten.h>
 
@@ -115,12 +115,8 @@ extern "C" void EMSCRIPTEN_KEEPALIVE rtmidi_onMidiMessageProc(
 
   message.bytes.assign(inputBytes, inputBytes + length);
 
-  if (data->usingCallback) {
-    RtMidiIn::RtMidiCallback callback =
-        reinterpret_cast<RtMidiIn::RtMidiCallback>(data->userCallback);
-    callback(message.timeStamp, &message.bytes, data->userData);
-  }
-  else if (data->queue.ringSize > 0) {
+  if (!data->callUserCallback(message.timeStamp, &message.bytes) &&
+      data->queue.ringSize > 0) {
     if (!data->queue.push(message))
       std::cerr << "MidiInWeb: message queue limit reached!!" << std::endl;
   }
@@ -130,4 +126,4 @@ extern "C" void EMSCRIPTEN_KEEPALIVE rtmidi_onMidiMessageProc(
   message.timeStamp = 0.0;
 }
 
-#endif // __WEB_MIDI_API__
+#endif // RTMIDI_API_WEBMIDI

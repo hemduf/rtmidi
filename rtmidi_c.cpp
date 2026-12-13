@@ -25,6 +25,7 @@ class StaticEnumAssertions { StaticEnumAssertions() {
     ENUM_EQUAL( RTMIDI_API_RTMIDI_DUMMY,    RtMidi::RTMIDI_DUMMY );
     ENUM_EQUAL( RTMIDI_API_WEB_MIDI_API,    RtMidi::WEB_MIDI_API );
     ENUM_EQUAL( RTMIDI_API_WINDOWS_UWP,     RtMidi::WINDOWS_UWP );
+    ENUM_EQUAL( RTMIDI_API_WINDOWS_MIDI_SERVICES, RtMidi::WINDOWS_MIDI_SERVICES );
 
     ENUM_EQUAL( RTMIDI_ERROR_WARNING,            RtMidiError::WARNING );
     ENUM_EQUAL( RTMIDI_ERROR_DEBUG_WARNING,      RtMidiError::DEBUG_WARNING );
@@ -37,6 +38,7 @@ class StaticEnumAssertions { StaticEnumAssertions() {
     ENUM_EQUAL( RTMIDI_ERROR_DRIVER_ERROR,       RtMidiError::DRIVER_ERROR );
     ENUM_EQUAL( RTMIDI_ERROR_SYSTEM_ERROR,       RtMidiError::SYSTEM_ERROR );
     ENUM_EQUAL( RTMIDI_ERROR_THREAD_ERROR,       RtMidiError::THREAD_ERROR );
+    ENUM_EQUAL( RTMIDI_ERROR_DRIVER_NOT_INSTALLED, RtMidiError::DRIVER_NOT_INSTALLED );
 }};
 
 template <typename T>
@@ -57,6 +59,7 @@ class CallbackProxyUserData
 extern "C" const unsigned int rtmidi_num_compiled_apis;
 
 static void rtmidi_set_error_msg (RtMidiPtr device, const char *err);
+static void rtmidi_clear_error (RtMidiPtr device);
 
 /* RtMidi API */
 const char* rtmidi_get_version()
@@ -98,6 +101,7 @@ enum RtMidiApi rtmidi_compiled_api_by_name(const char *name) {
 
 void rtmidi_open_port (RtMidiPtr device, unsigned int portNumber, const char *portName)
 {
+    rtmidi_clear_error (device);
     std::string name = portName;
     try {
         ((RtMidi*) device->ptr)->openPort (portNumber, name);
@@ -110,6 +114,7 @@ void rtmidi_open_port (RtMidiPtr device, unsigned int portNumber, const char *po
 
 void rtmidi_open_virtual_port (RtMidiPtr device, const char *portName)
 {
+    rtmidi_clear_error (device);
     std::string name = portName;
     try {
         ((RtMidi*) device->ptr)->openVirtualPort (name);
@@ -123,6 +128,7 @@ void rtmidi_open_virtual_port (RtMidiPtr device, const char *portName)
 
 void rtmidi_close_port (RtMidiPtr device)
 {
+    rtmidi_clear_error (device);
     try {
         ((RtMidi*) device->ptr)->closePort ();
 
@@ -134,6 +140,7 @@ void rtmidi_close_port (RtMidiPtr device)
 
 unsigned int rtmidi_get_port_count (RtMidiPtr device)
 {
+    rtmidi_clear_error (device);
     try {
         return ((RtMidi*) device->ptr)->getPortCount ();
 
@@ -146,6 +153,7 @@ unsigned int rtmidi_get_port_count (RtMidiPtr device)
 
 int rtmidi_get_port_name (RtMidiPtr device, unsigned int portNumber, char * bufOut, int * bufLen)
 {
+    rtmidi_clear_error (device);
     if (bufOut == nullptr && bufLen == nullptr) {
         return -1;
     }
@@ -168,12 +176,25 @@ int rtmidi_get_port_name (RtMidiPtr device, unsigned int portNumber, char * bufO
 }
 
 /* RtMidiIn API */
+
+// The RtMidiIn behind an RtMidiInPtr. It holds on to a message that did not fit
+// the caller's buffer, so rtmidi_in_get_message() can return it on the next
+// call. Kept here rather than in RtMidiWrapper so that struct does not change.
+namespace {
+struct RtMidiInC : public RtMidiIn
+{
+    using RtMidiIn::RtMidiIn;
+    std::vector<unsigned char> pending;
+    double pendingDelta = 0;
+};
+}
+
 RtMidiInPtr rtmidi_in_create_default ()
 {
     RtMidiWrapper* wrp = new RtMidiWrapper{};
 
     try {
-        RtMidiIn* rIn = new RtMidiIn ();
+        RtMidiIn* rIn = new RtMidiInC ();
 
         wrp->ptr = (void*) rIn;
         wrp->callback_proxy = 0;
@@ -198,7 +219,7 @@ RtMidiInPtr rtmidi_in_create (enum RtMidiApi api, const char *clientName, unsign
     RtMidiWrapper* wrp = new RtMidiWrapper{};
 
     try {
-        RtMidiIn* rIn = new RtMidiIn ((RtMidi::Api) api, name, queueSizeLimit);
+        RtMidiIn* rIn = new RtMidiInC ((RtMidi::Api) api, name, queueSizeLimit);
 
         wrp->ptr = (void*) rIn;
         wrp->callback_proxy = 0;
@@ -231,6 +252,7 @@ void rtmidi_in_free (RtMidiInPtr device)
 
 enum RtMidiApi rtmidi_in_get_current_api (RtMidiPtr device)
 {
+    rtmidi_clear_error (device);
     try {
         return (RtMidiApi) ((RtMidiIn*) device->ptr)->getCurrentApi ();
 
@@ -258,6 +280,7 @@ void error_callback_proxy (RtMidiError::Type type, const std::string &errorText,
 
 void rtmidi_in_set_callback (RtMidiInPtr device, RtMidiCCallback callback, void *userData)
 {
+    rtmidi_clear_error (device);
     device->callback_proxy = (void*) new CallbackProxyUserData<RtMidiCCallback> (callback, userData);
     try {
         ((RtMidiIn*) device->ptr)->setCallback (callback_proxy, device->callback_proxy);
@@ -271,6 +294,7 @@ void rtmidi_in_set_callback (RtMidiInPtr device, RtMidiCCallback callback, void 
 
 void rtmidi_in_cancel_callback (RtMidiInPtr device)
 {
+    rtmidi_clear_error (device);
     try {
         ((RtMidiIn*) device->ptr)->cancelCallback ();
         delete (CallbackProxyUserData<RtMidiCCallback>*) device->callback_proxy;
@@ -303,17 +327,41 @@ double rtmidi_in_get_message (RtMidiInPtr device,
                               unsigned char *message,
                               size_t *size)
 {
+    rtmidi_clear_error (device);
     try {
-        // FIXME: use allocator to achieve efficient buffering
-        std::vector<unsigned char> v;
-        double ret = ((RtMidiIn*) device->ptr)->getMessage (&v);
+        RtMidiInC *in = static_cast<RtMidiInC *> ((RtMidiIn*) device->ptr);
 
-        if (v.size () > 0 && v.size() <= *size) {
-            memcpy (message, v.data (), (int) v.size ());
+        // Take the next message from the queue, unless one is still waiting
+        // from a call whose buffer was too small.
+        if (in->pending.empty ()) {
+            in->pendingDelta = in->getMessage (&in->pending);
+        }
+        const size_t length = in->pending.size ();
+
+        // With no buffer, report the length and leave the message for the next call.
+        if (message == NULL) {
+            *size = length;
+            return 0;
         }
 
-        *size = v.size();
-        return ret;
+        // Too small: keep the message, and say how big the buffer has to be.
+        if (length > *size) {
+            std::string err = "rtmidi_in_get_message: a " + std::to_string (length)
+                + "-byte message did not fit the " + std::to_string (*size)
+                + "-byte buffer; it is kept for the next call.";
+            *size = length;
+            device->ok  = false;
+            rtmidi_set_error_msg (device, err.c_str ());
+            return -1;
+        }
+
+        if (length > 0) {
+            memcpy (message, in->pending.data (), length);
+        }
+        in->pending.clear ();
+
+        *size = length;
+        return in->pendingDelta;
     }
     catch (const RtMidiError & err) {
         device->ok  = false;
@@ -388,6 +436,7 @@ void rtmidi_out_free (RtMidiOutPtr device)
 
 enum RtMidiApi rtmidi_out_get_current_api (RtMidiPtr device)
 {
+    rtmidi_clear_error (device);
     try {
         return (RtMidiApi) ((RtMidiOut*) device->ptr)->getCurrentApi ();
 
@@ -401,6 +450,7 @@ enum RtMidiApi rtmidi_out_get_current_api (RtMidiPtr device)
 
 int rtmidi_out_send_message (RtMidiOutPtr device, const unsigned char *message, int length)
 {
+    rtmidi_clear_error (device);
     try {
         ((RtMidiOut*) device->ptr)->sendMessage (message, length);
         return 0;
@@ -423,4 +473,13 @@ static void rtmidi_set_error_msg (RtMidiPtr device, const char *err)
         free (device->msg);
     }
     device->msg = strdup(err);
+}
+
+static void rtmidi_clear_error (RtMidiPtr device)
+{
+    device->ok = true;
+    if (device->msg) {
+        free (device->msg);
+        device->msg = 0;
+    }
 }

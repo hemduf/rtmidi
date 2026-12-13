@@ -176,3 +176,27 @@ jobs:
           bld-webmidi/tests/${{ matrix.example }}.html
           bld-webmidi/tests/${{ matrix.example }}.js
           bld-webmidi/tests/${{ matrix.example }}.wasm
+
+  Windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+    - name: Windows MIDI Services metadata
+      # Not in any Windows SDK yet; Microsoft publishes it only as a release asset.
+      shell: pwsh
+      run: |
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest https://github.com/microsoft/MIDI/releases/download/inbox-preview-11/Windows.Devices.Midi2.0.99.92-preview.11.nupkg -OutFile midi2.nupkg
+        if ((Get-FileHash midi2.nupkg).Hash -ne '13AFC6E6DA2ADAC309AB8C174352F46F1C0EBE2D79E65475BD6274DEFB73DF74') { throw 'checksum mismatch' }
+        New-Item -ItemType Directory wms | Out-Null
+        C:\Windows\System32\tar.exe -xf midi2.nupkg -C wms ref/native
+    - name: CMake
+      env:
+        WindowsMidiServices_ROOT: ${{ github.workspace }}/wms/ref/native
+      run:
+        cmake -B bld-cmake -A x64 -DRTMIDI_API_WMS=ON -DBUILD_SHARED_LIBS=OFF
+        && cmake --build bld-cmake --config Release
+        && ctest --test-dir bld-cmake -C Release --output-on-failure
