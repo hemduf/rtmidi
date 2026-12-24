@@ -449,6 +449,15 @@ if(RTMIDI_BUILD_TESTING)
     set_tests_properties(cgetmessage PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME sysexinterleaved COMMAND sysexinterleaved)
     set_tests_properties(sysexinterleaved PROPERTIES SKIP_RETURN_CODE 77)
+    # It compiles RtMidi.cpp itself, with a small limit.
+    if("coremidi" IN_LIST API_LIST OR "alsa" IN_LIST API_LIST)
+      add_executable(sysexlimit tests/sysexlimit.cpp)
+      set_target_properties(sysexlimit PROPERTIES RUNTIME_OUTPUT_DIRECTORY tests)
+      target_compile_definitions(sysexlimit PRIVATE $<TARGET_PROPERTY:rtmidi,COMPILE_DEFINITIONS>)
+      target_link_libraries(sysexlimit PRIVATE $<TARGET_PROPERTY:rtmidi,LINK_LIBRARIES>)
+      add_test(NAME sysexlimit COMMAND sysexlimit)
+      set_tests_properties(sysexlimit PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     # The ALSA hotplug regression test probes the real ALSA sequencer, so it
     # builds with the other test programs and runs under CTest only - never
     # as part of the default build or of 'install' (packaging sandboxes and

@@ -1134,6 +1134,22 @@ static inline void rtmidiSplitRealtime( MidiInApi::RtMidiInData *data, std::vect
   bytes.resize( kept );
 }
 
+// The longest SysEx, in bytes, that an input joins from its pieces; 0: no limit.
+// A longer one is dropped, so a device that never sends the F7 cannot fill the
+// memory. Set it when compiling this file. CoreMIDI, ALSA and WinMM.
+#if !defined(RTMIDI_MAX_SYSEX_SIZE)
+  #define RTMIDI_MAX_SYSEX_SIZE 0
+#endif
+
+// Drops the SysEx being joined, with its memory, if it is too long.
+static inline bool rtmidiDropLongSysex( std::vector<unsigned char> &bytes )
+{
+  const size_t limit = RTMIDI_MAX_SYSEX_SIZE;
+  if ( limit == 0 || bytes.size() <= limit ) return false;
+  std::vector<unsigned char>().swap( bytes );
+  return true;
+}
+
 // A message that starts with this byte ends an open SysEx: a status byte other
 // than F0 (a new SysEx), F7 (its end) or real-time.
 static inline bool rtmidiEndsSysex( unsigned char first )
@@ -1361,14 +1377,17 @@ static void midiInputCallback( const MIDIPacketList *list, void *procRef, void *
         // If we're not ignoring sysex messages, copy the entire packet, then
         // split out any real-time bytes mixed into it (#247): they may sit
         // inside a SysEx without ending it, and are delivered on their own.
+        // Without a start, these are pieces of a SysEx that was too long.
         size_t from = message.bytes.size();
         for ( unsigned int j=0; j<nBytes; ++j )
           message.bytes.push_back( packet->data[j] );
         rtmidiSplitRealtime( data, message.bytes, from, message.timeStamp, "MidiInCore" );
+        if ( from == 0 ) message.bytes.clear();
+        else rtmidiDropLongSysex( message.bytes );
       }
       continueSysex = packet->data[nBytes-1] != 0xF7;
 
-      if ( !( data->ignoreFlags & 0x01 ) && !continueSysex ) {
+      if ( !( data->ignoreFlags & 0x01 ) && !continueSysex && !message.bytes.empty() ) {
         // If not a continuing sysex message, invoke the user callback function or queue the message.
         rtmidiDeliver( data, message, "MidiInCore" );
         message.bytes.clear();
@@ -1422,9 +1441,11 @@ static void midiInputCallback( const MIDIPacketList *list, void *procRef, void *
           // A fresh SysEx may have real-time bytes mixed into the same
           // packet (#247): split them out, delivered on their own, before
           // deciding whether the rest is complete.
-          if ( status == 0xF0 )
+          if ( status == 0xF0 ) {
             rtmidiSplitRealtime( data, message.bytes, 0, message.timeStamp, "MidiInCore" );
-          if ( !continueSysex ) {
+            rtmidiDropLongSysex( message.bytes );
+          }
+          if ( !continueSysex && !message.bytes.empty() ) {
             // If not a continuing sysex message, invoke the user callback function or queue the message.
             rtmidiDeliver( data, message, "MidiInCore" );
             message.bytes.clear();
@@ -2815,6 +2836,8 @@ static void *alsaMidiHandler( void *ptr )
               break;
             }
 
+        // What follows a SysEx that was too long has no start, and is dropped above.
+        if ( ev->type == SND_SEQ_EVENT_SYSEX ) rtmidiDropLongSysex( message.bytes );
         continueSysex = ( ( ev->type == SND_SEQ_EVENT_SYSEX ) && !message.bytes.empty() && ( message.bytes.back() != 0xF7 ) );
         if ( !continueSysex ) {
 
@@ -3729,6 +3752,8 @@ static void CALLBACK midiInputCallback( HMIDIIN /*hmin*/,
         if ( std::find_if( partial.begin() + from, partial.end(),
                            []( unsigned char b ) { return b >= 0xF8; } ) != partial.end() )
           rtmidiSplitRealtime( data, partial, from, winmmDeltaTime( data, apiData, timestamp ), "MidiInWinMM" );
+        // What follows a SysEx that was too long has no start, and is dropped.
+        rtmidiDropLongSysex( partial );
         complete = !partial.empty() && partial.back() == 0xF7;
       }
     }
