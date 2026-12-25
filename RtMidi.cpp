@@ -1315,7 +1315,7 @@ void RtMidi_disposeCoreMidiClientSingleton(){
 //*********************************************************************//
 
 static void midiInputCallback( const MIDIPacketList *list, void *procRef, void */*srcRef*/ )
-{
+try {
   MidiInApi::RtMidiInData *data = static_cast<MidiInApi::RtMidiInData *> (procRef);
   CoreMidiData *apiData = static_cast<CoreMidiData *> (data->apiData);
 
@@ -1467,6 +1467,11 @@ static void midiInputCallback( const MIDIPacketList *list, void *procRef, void *
 
     packet = MIDIPacketNext(packet);
   }
+}
+catch ( ... ) {
+  // The callback threw, or there is no memory for the message. An exception must
+  // not go through CoreMIDI: drop the message.
+  static_cast<MidiInApi::RtMidiInData *> (procRef)->message.bytes.clear();
 }
 
 MidiInCore :: MidiInCore( const std::string &clientName, unsigned int queueSizeLimit )
@@ -2131,8 +2136,12 @@ void MidiOutCore :: sendMessage( const unsigned char *message, size_t size )
 // ALSA header file.
 #include <alsa/asoundlib.h>
 
+// Define RTMIDI_ALSA_NO_RECONNECT when compiling this file to leave out the
+// automatic reconnection. It serves all the ports of a program with one thread
+// and one list, which a library that several plug-ins of one host carry may not
+// want. A port whose device goes away then stays silent, as with older ALSA.
 // USB identity lookup needs snd_seq_client_info_get_card() (ALSA 1.1.1).
-#if SND_LIB_VERSION >= 0x010101
+#if SND_LIB_VERSION >= 0x010101 && !defined(RTMIDI_ALSA_NO_RECONNECT)
 #include <algorithm>
 #include <fstream>
 #include <memory>
@@ -2705,7 +2714,7 @@ static void *alsaMidiHandler( void *ptr )
   poll_fds[0].fd = apiData->trigger_fds[0];
   poll_fds[0].events = POLLIN;
 
-  while ( data->doInput ) {
+  while ( data->doInput ) try {
 
     int pending = snd_seq_event_input_pending( apiData->seq, 1 );
     if ( pending == 0 ) {
@@ -2859,6 +2868,12 @@ static void *alsaMidiHandler( void *ptr )
       if ( !data->queue.push( message ) )
         std::cerr << "\nMidiInAlsa: message queue limit reached!!\n\n";
     }
+  }
+  catch ( ... ) {
+    // The callback threw, or there is no memory for the message. An exception
+    // that left this thread would end the program: drop the message and go on.
+    continueSysex = false;
+    message.bytes.clear();
   }
 
   if ( buffer ) free( buffer );
@@ -3684,12 +3699,41 @@ static double winmmDeltaTime( MidiInApi::RtMidiInData *data, WinMidiData *apiDat
   return delta;
 }
 
+// Requeues a SysEx buffer at the end of its scope, also after an exception:
+// without its buffers the port would get no SysEx any more.
+struct WinMMRequeue {
+  WinMidiData *apiData;
+  MIDIHDR *sysex;
+  ~WinMMRequeue()
+  {
+    // The WinMM API requires that the sysex buffer be requeued after
+    // input of each sysex message.  Even if we are ignoring sysex
+    // messages, we still need to requeue the buffer in case the user
+    // decides to not ignore sysex messages in the future.  However,
+    // it seems that WinMM calls this function with an empty sysex
+    // buffer when an application closes and in this case, we should
+    // avoid requeueing it, else the computer suddenly reboots after
+    // one or two minutes.
+    //
+    // Use the header WinMM handed back rather than indexing sysexBuffer: it is
+    // the same object, and the vector is cleared once the port has closed. Do
+    // not requeue while the port is closing, since the buffers are about to be
+    // unprepared and freed.
+    if ( sysex->dwBytesRecorded == 0 || apiData->closing ) return;
+    EnterCriticalSection( &(apiData->_mutex) );
+    MMRESULT result = midiInAddBuffer( apiData->inHandle, sysex, sizeof(MIDIHDR) );
+    LeaveCriticalSection( &(apiData->_mutex) );
+    if ( result != MMSYSERR_NOERROR )
+      std::cerr << "\nRtMidiIn::midiInputCallback: error sending sysex to Midi device!!\n\n";
+  }
+};
+
 static void CALLBACK midiInputCallback( HMIDIIN /*hmin*/,
                                         UINT inputStatus,
                                         DWORD_PTR instancePtr,
                                         DWORD_PTR midiMessage,
                                         DWORD timestamp )
-{
+try {
   if ( inputStatus != MIM_DATA && inputStatus != MIM_LONGDATA && inputStatus != MIM_LONGERROR ) return;
 
   //MidiInApi::RtMidiInData *data = static_cast<MidiInApi::RtMidiInData *> (instancePtr);
@@ -3727,6 +3771,8 @@ static void CALLBACK midiInputCallback( HMIDIIN /*hmin*/,
   }
   else { // Sysex message ( MIM_LONGDATA or MIM_LONGERROR )
     MIDIHDR *sysex = ( MIDIHDR *) midiMessage;
+    WinMMRequeue requeue = { apiData, sysex };
+    (void) requeue;
     const unsigned char *bytes = (const unsigned char *) sysex->lpData;
     const DWORD nBytes = sysex->dwBytesRecorded;
     std::vector<unsigned char> &partial = apiData->sysexPartial;
@@ -3758,31 +3804,6 @@ static void CALLBACK midiInputCallback( HMIDIIN /*hmin*/,
       }
     }
 
-    // The WinMM API requires that the sysex buffer be requeued after
-    // input of each sysex message.  Even if we are ignoring sysex
-    // messages, we still need to requeue the buffer in case the user
-    // decides to not ignore sysex messages in the future.  However,
-    // it seems that WinMM calls this function with an empty sysex
-    // buffer when an application closes and in this case, we should
-    // avoid requeueing it, else the computer suddenly reboots after
-    // one or two minutes.
-    //
-    // Use the header WinMM handed back rather than indexing sysexBuffer: it is
-    // the same object, and the vector is cleared once the port has closed. Do
-    // not requeue while the port is closing, since the buffers are about to be
-    // unprepared and freed.
-    if ( sysex->dwBytesRecorded > 0 ) {
-
-      if ( !apiData->closing )
-      {
-          EnterCriticalSection( &(apiData->_mutex) );
-          MMRESULT result = midiInAddBuffer( apiData->inHandle, sysex, sizeof(MIDIHDR) );
-          LeaveCriticalSection( &(apiData->_mutex) );
-          if ( result != MMSYSERR_NOERROR )
-              std::cerr << "\nRtMidiIn::midiInputCallback: error sending sysex to Midi device!!\n\n";
-      }
-    }
-
     if ( !complete ) return;
     apiData->message.bytes.swap( partial );
     partial.clear();
@@ -3794,6 +3815,13 @@ static void CALLBACK midiInputCallback( HMIDIIN /*hmin*/,
   rtmidiDeliver( data, apiData->message, "MidiInWinMM" );
 
   // Clear the vector for the next input message.
+  apiData->message.bytes.clear();
+}
+catch ( ... ) {
+  // The callback threw, or there is no memory for the message. An exception must
+  // not go through WinMM: drop the message.
+  WinMidiData *apiData = static_cast<WinMidiData *> ( ( (MidiInApi::RtMidiInData *) instancePtr )->apiData );
+  apiData->sysexPartial.clear();
   apiData->message.bytes.clear();
 }
 
