@@ -488,6 +488,17 @@ class RTMIDI_DLL_PUBLIC RtMidiIn : public RtMidi
   */
   virtual void setBufferSize( unsigned int size, unsigned int count );
 
+  //! Return when the system received the message that the user callback is running for.
+  /*!
+    In nanoseconds of std::chrono::steady_clock, or 0 when the API or the
+    message has no such time. Only the CoreMIDI and ALSA APIs have one. With
+    CoreMIDI, a program that sends to a port chooses the time. A SysEx in
+    several pieces has the time of the first one.
+
+    Call it only inside the user callback.
+  */
+  long long getSystemTime( void ) const;
+
  protected:
   void openMidiApi( RtMidi::Api api, const std::string &clientName, unsigned int queueSizeLimit );
 };
@@ -707,6 +718,7 @@ class RTMIDI_DLL_PUBLIC MidiInApi : public MidiApi
   virtual void ignoreTypes( bool midiSysex, bool midiTime, bool midiSense );
   virtual double getMessage( std::vector<unsigned char> *message );
   virtual void setBufferSize( unsigned int size, unsigned int count );
+  long long getSystemTime( void ) const { return inputData_.systemTime; }
 
   // A MIDI structure used internally by the class to store incoming
   // messages.  Each message represents one and only one MIDI message.
@@ -716,9 +728,12 @@ class RTMIDI_DLL_PUBLIC MidiInApi : public MidiApi
     //! Time in seconds elapsed since the previous message
     double timeStamp;
 
+    //! When the system received the message; see getSystemTime().
+    long long systemTime;
+
     // Default constructor.
     MidiMessage()
-      : bytes(0), timeStamp(0.0) {}
+      : bytes(0), timeStamp(0.0), systemTime(0) {}
   };
 
   // A single-producer, single-consumer ring buffer: the backend's input
@@ -759,19 +774,23 @@ class RTMIDI_DLL_PUBLIC MidiInApi : public MidiApi
     bool continueSysex;
     unsigned int bufferSize;
     unsigned int bufferCount;
+    // Of the message that the user callback runs for. Only the input thread uses it.
+    long long systemTime;
 
     // Default constructor.
     RtMidiInData()
       : ignoreFlags(7), doInput(false), firstMessage(true), apiData(0), usingCallback(false),
-        userCallback(0), userData(0), continueSysex(false), bufferSize(1024), bufferCount(4) {}
+        userCallback(0), userData(0), continueSysex(false), bufferSize(1024), bufferCount(4),
+        systemTime(0) {}
 
     // Called by the backends' input threads: passes the message to the user
     // callback and returns true, or returns false if none is set (the message
     // then belongs in the queue). cancelCallback() only clears usingCallback,
     // so a thread that has just seen it set still reads a valid callback.
-    bool callUserCallback( double timeStamp, std::vector<unsigned char> *bytes )
+    bool callUserCallback( double timeStamp, std::vector<unsigned char> *bytes, long long messageTime = 0 )
     {
       if ( !usingCallback.load( std::memory_order_acquire ) ) return false;
+      systemTime = messageTime;
       RtMidiIn::RtMidiCallback callback = userCallback.load( std::memory_order_relaxed );
       callback( timeStamp, bytes, userData.load( std::memory_order_relaxed ) );
       return true;
@@ -814,6 +833,7 @@ inline void RtMidiIn :: ignoreTypes( bool midiSysex, bool midiTime, bool midiSen
 inline double RtMidiIn :: getMessage( std::vector<unsigned char> *message ) { return static_cast<MidiInApi *>(rtapi_)->getMessage( message ); }
 inline void RtMidiIn :: setErrorCallback( RtMidiErrorCallback errorCallback, void *userData ) { rtapi_->setErrorCallback(errorCallback, userData); }
 inline void RtMidiIn :: setBufferSize( unsigned int size, unsigned int count ) { static_cast<MidiInApi *>(rtapi_)->setBufferSize(size, count); }
+inline long long RtMidiIn :: getSystemTime( void ) const { return static_cast<const MidiInApi *>(rtapi_)->getSystemTime(); }
 
 inline RtMidi::Api RtMidiOut :: getCurrentApi( void ) throw() { return rtapi_->getCurrentApi(); }
 inline void RtMidiOut :: openPort( unsigned int portNumber, const std::string &portName ) { rtapi_->openPort( portNumber, portName ); }

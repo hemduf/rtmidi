@@ -462,6 +462,11 @@ if(RTMIDI_BUILD_TESTING)
       target_link_libraries(callbackthrows PRIVATE rtmidi)
       add_test(NAME callbackthrows COMMAND callbackthrows)
       set_tests_properties(callbackthrows PROPERTIES SKIP_RETURN_CODE 77)
+      add_executable(systemtime tests/systemtime.cpp)
+      set_target_properties(systemtime PROPERTIES RUNTIME_OUTPUT_DIRECTORY tests)
+      target_link_libraries(systemtime PRIVATE rtmidi)
+      add_test(NAME systemtime COMMAND systemtime)
+      set_tests_properties(systemtime PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     # The ALSA hotplug regression test probes the real ALSA sequencer, so it
     # builds with the other test programs and runs under CTest only - never

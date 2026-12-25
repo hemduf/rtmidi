@@ -72,6 +72,7 @@
 
 #include "RtMidi.h"
 #include <algorithm>
+#include <chrono>
 #include <sstream>
 
 using namespace rt::midi;
@@ -1104,7 +1105,7 @@ void MidiInApi :: cancelCallback()
 // Passes a message to the user callback, or queues it.
 static inline void rtmidiDeliver( MidiInApi::RtMidiInData *data, MidiInApi::MidiMessage &message, const char *who )
 {
-  if ( !data->callUserCallback( message.timeStamp, &message.bytes ) && !data->queue.push( message ) )
+  if ( !data->callUserCallback( message.timeStamp, &message.bytes, message.systemTime ) && !data->queue.push( message ) )
     std::cerr << "\n" << who << ": message queue limit reached!!\n\n";
 }
 
@@ -1119,7 +1120,8 @@ static inline bool rtmidiIgnoredRealtime( unsigned char byte, unsigned char igno
 // Real-time bytes may sit inside a SysEx without ending it. Takes those from
 // bytes[from] on out of the SysEx and delivers each as its own message.
 static inline void rtmidiSplitRealtime( MidiInApi::RtMidiInData *data, std::vector<unsigned char> &bytes,
-                                        size_t from, double timeStamp, const char *who )
+                                        size_t from, double timeStamp, const char *who,
+                                        long long systemTime = 0 )
 {
   size_t kept = from;
   for ( size_t i = from; i < bytes.size(); i++ ) {
@@ -1129,10 +1131,33 @@ static inline void rtmidiSplitRealtime( MidiInApi::RtMidiInData *data, std::vect
     MidiInApi::MidiMessage realtime;
     realtime.bytes.assign( 1, byte );
     realtime.timeStamp = timeStamp;
+    realtime.systemTime = systemTime;
     rtmidiDeliver( data, realtime, who );
   }
   bytes.resize( kept );
 }
+
+#if defined(RTMIDI_API_CORE) || defined(RTMIDI_API_ALSA)
+// How far steady_clock is ahead of the clock of an API, in nanoseconds. read()
+// gives the time of the API, between two readings of steady_clock; it is done
+// again when the thread was held up meanwhile. False when read() fails.
+template <class Read>
+static bool rtmidiSteadyOffset( Read read, long long *offset )
+{
+  long long shortest = -1;
+  for ( int i = 0; i < 4 && ( shortest < 0 || shortest > 5000 ); ++i ) {
+    long long time = 0;
+    const auto before = std::chrono::steady_clock::now();
+    if ( !read( &time ) ) return false;
+    const auto after = std::chrono::steady_clock::now();
+    const long long took = std::chrono::duration_cast<std::chrono::nanoseconds>( after - before ).count();
+    if ( shortest >= 0 && took >= shortest ) continue;
+    shortest = took;
+    *offset = std::chrono::duration_cast<std::chrono::nanoseconds>( before.time_since_epoch() ).count() + took / 2 - time;
+  }
+  return true;
+}
+#endif
 
 // The longest SysEx, in bytes, that an input joins from its pieces; 0: no limit.
 // A longer one is dropped, so a device that never sends the F7 cannot fill the
@@ -1314,6 +1339,23 @@ void RtMidi_disposeCoreMidiClientSingleton(){
 //  Class Definitions: MidiInCore
 //*********************************************************************//
 
+// The time stamp of a packet in nanoseconds of steady_clock, or 0 when it has none. The
+// host time stops while the computer sleeps, which steady_clock does not.
+static long long coreSystemTime( MIDITimeStamp timeStamp )
+{
+  // More than 100 years of nanoseconds would not fit below: no such time is true.
+  if ( timeStamp == 0 || timeStamp > ( 1ULL << 56 ) ) return 0;
+  const unsigned long long nanos = AudioConvertHostTimeToNanos( timeStamp );
+  long long offset = 0;
+  const auto read = []( long long *time ) {
+    const unsigned long long now = AudioGetCurrentHostTime();
+    *time = (long long) AudioConvertHostTimeToNanos( now );
+    return true;
+  };
+  if ( nanos > ( 1ULL << 62 ) || !rtmidiSteadyOffset( read, &offset ) ) return 0;
+  return (long long) nanos + offset;
+}
+
 static void midiInputCallback( const MIDIPacketList *list, void *procRef, void */*srcRef*/ )
 try {
   MidiInApi::RtMidiInData *data = static_cast<MidiInApi::RtMidiInData *> (procRef);
@@ -1350,6 +1392,9 @@ try {
       message.bytes.clear();
     }
 
+    const long long systemTime = coreSystemTime( packet->timeStamp );
+    if ( !continueSysex ) message.systemTime = systemTime;
+
     // Calculate time stamp.
     if ( data->firstMessage ) {
       message.timeStamp = 0.0;
@@ -1381,7 +1426,7 @@ try {
         size_t from = message.bytes.size();
         for ( unsigned int j=0; j<nBytes; ++j )
           message.bytes.push_back( packet->data[j] );
-        rtmidiSplitRealtime( data, message.bytes, from, message.timeStamp, "MidiInCore" );
+        rtmidiSplitRealtime( data, message.bytes, from, message.timeStamp, "MidiInCore", systemTime );
         if ( from == 0 ) message.bytes.clear();
         else rtmidiDropLongSysex( message.bytes );
       }
@@ -1442,7 +1487,7 @@ try {
           // packet (#247): split them out, delivered on their own, before
           // deciding whether the rest is complete.
           if ( status == 0xF0 ) {
-            rtmidiSplitRealtime( data, message.bytes, 0, message.timeStamp, "MidiInCore" );
+            rtmidiSplitRealtime( data, message.bytes, 0, message.timeStamp, "MidiInCore", systemTime );
             rtmidiDropLongSysex( message.bytes );
           }
           if ( !continueSysex && !message.bytes.empty() ) {
@@ -2677,6 +2722,23 @@ static double alsaDeltaTime( AlsaMidiData *apiData, MidiInApi::RtMidiInData *dat
   return time;
 }
 
+// The time stamp of an event in nanoseconds of steady_clock, or 0 when it has none: it
+// is a time of the queue of this input.
+static long long alsaSystemTime( AlsaMidiData *apiData, const snd_seq_event_t *ev )
+{
+  if ( ( ev->flags & SND_SEQ_TIME_STAMP_MASK ) != SND_SEQ_TIME_STAMP_REAL || ev->queue != apiData->queue_id ) return 0;
+  const auto nanos = []( const snd_seq_real_time_t &time ) { return time.tv_sec * 1000000000LL + time.tv_nsec; };
+  snd_seq_queue_status_t *status;
+  snd_seq_queue_status_alloca( &status );
+  long long offset = 0;
+  const auto read = [&]( long long *time ) {
+    if ( snd_seq_get_queue_status( apiData->seq, apiData->queue_id, status ) < 0 ) return false;
+    *time = nanos( *snd_seq_queue_status_get_real_time( status ) );
+    return true;
+  };
+  return rtmidiSteadyOffset( read, &offset ) ? nanos( ev->time.time ) + offset : 0;
+}
+
 static void *alsaMidiHandler( void *ptr )
 {
   MidiInApi::RtMidiInData *data = static_cast<MidiInApi::RtMidiInData *> (ptr);
@@ -2820,6 +2882,7 @@ static void *alsaMidiHandler( void *ptr )
         MidiInApi::MidiMessage realtime;
         realtime.bytes.assign( 1, buffer[0] );
         realtime.timeStamp = alsaDeltaTime( apiData, data, ev );
+        realtime.systemTime = alsaSystemTime( apiData, ev );
         rtmidiDeliver( data, realtime, "MidiInAlsa" );
         nBytes = 0;
       }
@@ -2834,14 +2897,17 @@ static void *alsaMidiHandler( void *ptr )
           continueSysex = false;
 
         size_t from = continueSysex ? message.bytes.size() : 0;
-        if ( !continueSysex )
+        if ( !continueSysex ) {
+          message.systemTime = alsaSystemTime( apiData, ev );
           message.bytes.assign( buffer, &buffer[nBytes] );
+        }
         else
           message.bytes.insert( message.bytes.end(), buffer, &buffer[nBytes] );
         if ( ev->type == SND_SEQ_EVENT_SYSEX )
           for ( size_t i = from; i < message.bytes.size(); i++ )
             if ( message.bytes[i] >= 0xF8 ) {
-              rtmidiSplitRealtime( data, message.bytes, from, alsaDeltaTime( apiData, data, ev ), "MidiInAlsa" );
+              rtmidiSplitRealtime( data, message.bytes, from, alsaDeltaTime( apiData, data, ev ), "MidiInAlsa",
+                                   alsaSystemTime( apiData, ev ) );
               break;
             }
 
@@ -2863,7 +2929,7 @@ static void *alsaMidiHandler( void *ptr )
     snd_seq_free_event( ev );
     if ( message.bytes.size() == 0 || continueSysex ) continue;
 
-    if ( !data->callUserCallback( message.timeStamp, &message.bytes ) ) {
+    if ( !data->callUserCallback( message.timeStamp, &message.bytes, message.systemTime ) ) {
       // As long as we haven't reached our queue size limit, push the message.
       if ( !data->queue.push( message ) )
         std::cerr << "\nMidiInAlsa: message queue limit reached!!\n\n";
